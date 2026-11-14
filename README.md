@@ -54,3 +54,19 @@ Allowed commands: `node --test`, `npm test`, `git status --short`, and `git diff
 - `POST /api/runs/:id/workspace/approvals/:ticketId` accepts `{"approve":true}` or `{"approve":false}`.
 
 **Scope/limitations:** This is an approval-gated human-operated workspace, not yet an autonomous agent tool loop. Approval tickets are in memory and expire on server restart. The audit log and written files persist. In-progress model calls are marked interrupted after restart, not automatically resumed. No OS/container isolation is provided: execute only trusted code, use a dedicated unprivileged account, and **do not expose the server to untrusted networks**. A future stage should add container execution isolation and AI-proposed tool actions.
+
+## Ollama connection troubleshooting
+
+Agent Yard's backend (Node.js), **not your browser**, contacts Ollama. The default `http://127.0.0.1:11434` works only when Ollama runs on the same host or container network namespace as Agent Yard. On a separate Ollama host use `http://OLLAMA-LAN-IP:11434` in Settings. For a Docker-based Agent Yard, localhost means the container itself.
+
+From the **Agent Yard host**, verify the selected service:
+
+```sh
+curl -v http://OLLAMA-LAN-IP:11434/api/tags
+```
+
+If the Ollama host listens only on loopback, configure its listener to accept connections from the trusted LAN, e.g. set `OLLAMA_HOST=0.0.0.0:11434` in the Ollama service environment, restart it, and allow TCP 11434 between the machines.
+
+Use **Test connection**, then **Save settings**. A test probes the entered URL without saving it. Save now validates the endpoint and saves an actual available model selection before reporting success. The API attempts `/api/tags` and, if necessary, `/v1/models`, reporting failures instead of silently showing an empty selector.
+
+For diagnosis from a browser with Agent Yard open, request `/api/models` on the Agent Yard origin, not on the browser's Ollama host. If models load but missions fail, confirm the configured model supports the Ollama `/api/chat` endpoint and inspect the per-agent error in the mission result.
