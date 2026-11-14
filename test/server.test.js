@@ -140,3 +140,36 @@ test('rejects invalid endpoint schemes and empty missions', async (t) => {
   const emptyMission = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task: '', model: 'anything' }) });
   assert.equal(emptyMission.status, 400);
 });
+
+test('connection probe reports endpoint and API, including OpenAI-compatible fallback', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  const mock = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/tags') return res.end(JSON.stringify({ models: [] }));
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'cloud-model' }] }));
+    res.statusCode = 404; res.end('{}');
+  });
+  const ollamaUrl = await listen(mock);
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  t.after(async () => {
+    await Promise.all([new Promise(resolve => app.close(resolve)), new Promise(resolve => mock.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  const probe = await fetch(appUrl + '/api/models', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ endpoint: ollamaUrl })
+  });
+  assert.equal(probe.status, 200);
+  const found = await probe.json();
+  assert.equal(found.endpoint, ollamaUrl);
+  assert.equal(found.api, '/v1/models');
+  assert.equal(found.models[0].id, 'cloud-model');
+  const bad = await fetch(appUrl + '/api/models', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ endpoint: 'http://127.0.0.1:1' })
+  });
+  assert.equal(bad.status, 502);
+  const details = await bad.json();
+  assert.match(details.error, /127\.0\.0\.1:1/);
+  assert.match(details.error, /No models discovered/);
+});
