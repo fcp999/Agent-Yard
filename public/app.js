@@ -68,7 +68,7 @@ async function loadModels(preferred = '') { const list = await api('/api/models'
 async function loadSettings() {
   settings = await api('/api/settings'); $('#endpoint').value = settings.endpoint; $('#timeout').value = settings.timeoutSeconds;
   try { await loadModels(settings.model); }
-  catch (err) { model.innerHTML = '<option value="">Connection unavailable</option>'; document.querySelectorAll('.role-model').forEach((select) => { select.innerHTML = '<option value="">Connection unavailable</option>'; }); setConnection(false, 'Ollama unavailable'); errorBox.textContent = err.message; errorBox.hidden = false; }
+  catch (err) { model.innerHTML = '<option value="">Connection unavailable</option>'; document.querySelectorAll('.role-model').forEach((select) => { select.innerHTML = '<option value="">Connection unavailable</option>'; }); setConnection(false, 'Ollama unavailable: ' + settings.endpoint); errorBox.textContent = err.message; errorBox.hidden = false; }
 }
 
 function statusClass(status) { return ['error', 'cancelled'].includes(status) ? 'failed' : ''; }
@@ -197,8 +197,25 @@ $('#preset').addEventListener('change', () => applyPreset($('#preset').value));
 $('#settings-open').addEventListener('click', () => { $('#settings-message').textContent = ''; $('#settings-message').style.color = 'var(--lime)'; dialog.showModal(); });
 $('#save-settings').addEventListener('click', async () => {
   const message = $('#settings-message'); message.textContent = 'Saving…'; message.style.color = 'var(--lime)';
-  try { const next = await api('/api/settings', { method: 'PUT', body: JSON.stringify({ endpoint: $('#endpoint').value, model: model.value, models: roleModels(), timeoutSeconds: $('#timeout').value }) }); settings = next; await loadModels(settings.model); message.textContent = 'Saved and connected.'; }
-  catch (err) { message.textContent = err.message; message.style.color = '#ffad9e'; }
+  try {
+    const result = await api('/api/models', { method: 'POST', body: JSON.stringify({ endpoint: $('#endpoint').value }) });
+    const available = result.models;
+    const desiredModel = available.some(item => item.id === model.value) ? model.value : available[0].id;
+    const selected = Object.fromEntries(Object.entries(roleModels()).map(([role, chosen]) =>
+      [role, available.some(item => item.id === chosen) ? chosen : desiredModel]));
+    const next = await api('/api/settings', { method: 'PUT', body: JSON.stringify({
+      endpoint: result.endpoint, model: desiredModel, models: selected, timeoutSeconds: $('#timeout').value
+    }) });
+    settings = next;
+    populateModels(available, next.model);
+    $('#endpoint').value = next.endpoint;
+    message.textContent = 'Connected to ' + result.endpoint + ' (' + available.length + ' models via ' + result.api + '). Settings saved.';
+    setConnection(true, 'Ollama: ' + result.endpoint);
+    errorBox.hidden = true;
+  } catch (err) {
+    message.textContent = 'Not saved: ' + err.message;
+    message.style.color = '#ffad9e';
+  }
 });
 $('#test-connection').addEventListener('click', async () => {
   const message = $('#settings-message'); message.textContent = 'Checking Ollama…'; message.style.color = 'var(--lime)';
