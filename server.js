@@ -80,17 +80,38 @@ async function getSettings(stateDir = dataDir) {
 async function fetchModels(settings) {
   const base = normalizeEndpoint(settings.endpoint);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12_000);
+  const timer = setTimeout(() => controller.abort(), 12000);
+  const diagnostics = [];
   try {
-    const native = await fetch(`${base}/api/tags`, { signal: controller.signal });
-    if (native.ok) {
-      const data = await native.json();
-      return (data.models || []).map((m) => ({ id: m.name, name: m.name, size: m.details?.parameter_size || '' }));
+    for (const route of ['/api/tags', '/v1/models']) {
+      try {
+        const response = await fetch(base + route, { signal: controller.signal });
+        if (!response.ok) {
+          diagnostics.push(route + ': HTTP ' + response.status);
+          continue;
+        }
+        const content = await response.json();
+        const found = route === '/api/tags'
+          ? (Array.isArray(content.models) ? content.models : []).map(m => ({
+              id: m.name || m.model, name: m.name || m.model, size: m.details?.parameter_size || ''
+            }))
+          : (Array.isArray(content.data) ? content.data : []).map(m => ({
+              id: m.id, name: m.id, size: ''
+            }));
+        const models = found.filter(m => typeof m.id === 'string' && m.id.length);
+        if (models.length) return { models, endpoint: base, api: route };
+        diagnostics.push(route + ': valid response but no models');
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        diagnostics.push(route + ': ' + error.message);
+      }
     }
-    const compatible = await fetch(`${base}/v1/models`, { signal: controller.signal });
-    if (!compatible.ok) throw new Error(`Model list failed (${compatible.status}).`);
-    const data = await compatible.json();
-    return (data.data || []).map((m) => ({ id: m.id, name: m.id, size: '' }));
+    throw Object.assign(new Error('No models discovered at ' + base + '. ' + diagnostics.join('; ') +
+      '. Check that Ollama is running, the port is reachable from the Agent Yard server, and models are installed.'), { status: 502 });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('Timed out connecting to ' + base + ' (12 seconds). Verify host, port and firewall.');
+    if (error.cause?.code) error.message += ' (' + error.cause.code + ')';
+    throw error;
   } finally { clearTimeout(timer); }
 }
 
@@ -275,11 +296,11 @@ export function createServer({ stateDir = dataDir } = {}) {
       }
       if (req.method === 'POST' && url.pathname === '/api/models') {
         const input = await bodyJson(req);
-        try { const settings = await getSettings(stateDir); const endpoint = input.endpoint ? normalizeEndpoint(input.endpoint) : settings.endpoint; return json(res, 200, { models: await fetchModels({ ...settings, endpoint }) }); }
+        try { const settings = await getSettings(stateDir); const endpoint = input.endpoint ? normalizeEndpoint(input.endpoint) : settings.endpoint; return json(res, 200, await fetchModels({ ...settings, endpoint })); }
         catch (err) { return json(res, 502, { error: err.name === 'AbortError' ? 'Ollama did not answer within 12 seconds.' : err.message }); }
       }
       if (req.method === 'GET' && url.pathname === '/api/models') {
-        try { return json(res, 200, { models: await fetchModels(await getSettings(stateDir)) }); }
+        try { return json(res, 200, await fetchModels(await getSettings(stateDir))); }
         catch (err) { return json(res, 502, { error: err.name === 'AbortError' ? 'Ollama did not answer within 12 seconds.' : err.message }); }
       }
       if (req.method === 'GET' && url.pathname === '/api/runs') return json(res, 200, { runs: (await getRuns()).slice(0, 30) });
