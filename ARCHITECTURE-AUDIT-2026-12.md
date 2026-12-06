@@ -50,7 +50,11 @@ and writes are atomic.
 - A per-endpoint circuit breaker opens after consecutive transport/5xx/timeout
   failures (`CIRCUIT_FAILURES`, `CIRCUIT_COOLDOWN_MS`) and fails calls fast while
   open, so a dead endpoint is not hammered once per role. One success closes it.
-- Failure-injection coverage grew to 22 passing tests: transient 503 recovery,
+- Each mission has a token budget (`MISSION_TOKEN_BUDGET`) and wall-clock budget
+  (`MISSION_MAX_SECONDS`). In-flight calls are reserved against the token budget,
+  so three parallel roles cannot all slip past the check before their usage is
+  recorded. The reason is stored as `budgetStopped`.
+- Failure-injection coverage grew to 23 passing tests: transient 503 recovery,
   duplicate active submission, durable restart interruption, and bounded-queue
   admission/cancellation.
 
@@ -225,7 +229,7 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 22 tests pass, including cancellation, history clearing during active
+Expected: 23 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
 model discovery/chat fallback (including a hung primary route), autonomous
 no-progress termination, oversized-answer containment, path

@@ -39,6 +39,11 @@ default 3; `CIRCUIT_COOLDOWN_MS`, default 60 s). While open, calls fail fast wit
 "Endpoint paused…" instead of retrying a dead endpoint for every role, and the
 next successful call closes the circuit.
 
+Each mission also has a spending budget: `MISSION_TOKEN_BUDGET` (default 400,000
+total tokens) and `MISSION_MAX_SECONDS` (default 1800). When either is reached the
+remaining roles and the Coordinator are refused, the run records
+`budgetStopped`, and no further model calls are made.
+
 Transient network, HTTP 408/429, and server-side model failures are retried with
 a short bounded backoff. Identical submissions reuse an active mission instead
 of launching duplicate model work. If the service restarts during a mission,

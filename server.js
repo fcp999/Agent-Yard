@@ -234,6 +234,31 @@ export function createServer({ stateDir = dataDir } = {}) {
   // every mission. One success closes it again.
   const circuit = { failures: 0, openUntil: 0, lastError: null };
   const circuitThreshold = Math.max(1, Number(process.env.CIRCUIT_FAILURES) || 3);
+  // Per-mission budgets. A mission stops spending once either bound is hit; the
+  // abort reason is recorded rather than reported as a model failure.
+  const missionTokenBudget = Math.max(0, Number(process.env.MISSION_TOKEN_BUDGET) || 400_000);
+  const missionWallClockMs = Math.max(0, Number(process.env.MISSION_MAX_SECONDS) * 1000 || 30 * 60_000);
+  function budgetExceeded(run) {
+    if (!run.startedAt) return null;
+    const calls = run.modelCalls || [];
+    const spent = calls.reduce((sum, call) => sum + (call.totalTokens || 0), 0);
+    // Reserve a conservative estimate for calls that are in flight but have not
+    // returned usage yet; otherwise parallel roles all pass the check before any
+    // of their token counts are recorded.
+    const inflight = run.inflightCalls || 0;
+    const estimate = calls.length
+      ? Math.ceil(calls.reduce((sum, call) => sum + (call.totalTokens || 0), 0) / calls.length)
+      : 0;
+    const reserved = spent + inflight * estimate;
+    if (missionTokenBudget && (reserved >= missionTokenBudget && inflight > 0 || spent >= missionTokenBudget)) {
+      return `Mission token budget reached (${spent} of ${missionTokenBudget}).`;
+    }
+    const elapsed = Date.now() - Date.parse(run.startedAt);
+    if (missionWallClockMs && elapsed >= missionWallClockMs) {
+      return `Mission wall-clock budget reached (${Math.round(elapsed / 1000)}s of ${Math.round(missionWallClockMs / 1000)}s).`;
+    }
+    return null;
+  }
   const circuitCooldownMs = Math.max(1000, Number(process.env.CIRCUIT_COOLDOWN_MS) || 60_000);
   const breaker = {
     onSuccess() { circuit.failures = 0; circuit.openUntil = 0; circuit.lastError = null; },
@@ -243,14 +268,30 @@ export function createServer({ stateDir = dataDir } = {}) {
       if (circuit.failures >= circuitThreshold) circuit.openUntil = Date.now() + circuitCooldownMs;
     },
   };
-  const guardedAsk = (settings, model, messages, signal) => {
+  const guardedAsk = async (settings, model, messages, signal, run) => {
+    if (run) {
+      const exceeded = budgetExceeded(run);
+      if (exceeded) {
+        return Promise.reject(Object.assign(new Error(exceeded), { budgetExceeded: true }));
+      }
+    }
     if (circuit.openUntil > Date.now()) {
-      return Promise.reject(Object.assign(
+      throw Object.assign(
         new Error(`Endpoint paused after ${circuit.failures} consecutive failures until ${new Date(circuit.openUntil).toISOString()}.`),
         { circuitOpen: true },
-      ));
+      );
     }
-    return askModel(settings, model, messages, signal, breaker);
+    if (run) run.inflightCalls = (run.inflightCalls || 0) + 1;
+    try {
+      const result = await askModel(settings, model, messages, signal, breaker);
+      if (run) {
+        run.modelCalls ||= [];
+        run.modelCalls.push({ at: new Date().toISOString(), ...result.metrics });
+      }
+      return result;
+    } finally {
+      if (run) run.inflightCalls = Math.max(0, (run.inflightCalls || 1) - 1);
+    }
   };
   const activeRounds = new Set();
   const waitingRounds = [];
@@ -371,7 +412,7 @@ export function createServer({ stateDir = dataDir } = {}) {
           const response = await guardedAsk(settings, agent.model, [
             { role: 'system', content: `${role.prompt}\n\nYou are the ${role.name} in a local multi-agent workbench. Be direct and useful. Do not claim to have changed files or run commands.` },
             { role: 'user', content: round.prompt }
-          ], controller.signal);
+          ], controller.signal, run);
           agent.answer = response.content; agent.metrics = response.metrics; agent.status = 'complete';
         } catch (err) {
           agent.status = controller.signal.aborted ? 'cancelled' : 'error';
@@ -390,7 +431,7 @@ export function createServer({ stateDir = dataDir } = {}) {
             const response = await guardedAsk(settings, run.model, [
               { role: 'system', content: 'You are the Coordinator for Agent Yard. Synthesize independent agent responses into one clear, actionable answer. Start with the recommended outcome, reconcile disagreements, flag unresolved uncertainty, and give concrete next steps. Do not invent facts or claim work was performed.' },
               { role: 'user', content: `Mission: ${run.task}\n\nCurrent round request: ${round.prompt}\n\nAgent responses:\n${synthesisContext}` }
-            ], controller.signal);
+            ], controller.signal, run);
             round.coordinator.answer = response.content; round.coordinator.metrics = response.metrics; round.coordinator.status = 'complete';
           } catch (err) {
             round.coordinator.status = controller.signal.aborted ? 'cancelled' : 'error';
@@ -429,12 +470,13 @@ export function createServer({ stateDir = dataDir } = {}) {
         const response = await guardedAsk(settings, agent.model, [
           { role: 'system', content: `${role.prompt}\n\nYou are the ${role.name} in a local multi-agent workbench. Be direct and useful. Do not claim to have changed files or run commands.` },
           { role: 'user', content: round.prompt }
-        ], signal);
+        ], signal, run);
         agent.answer = response.content;
         agent.metrics = response.metrics;
         agent.status = 'complete';
       } catch (err) {
         agent.status = signal.aborted ? 'cancelled' : 'error';
+        if (err.budgetExceeded) run.budgetStopped = err.message;
         agent.answer = signal.aborted ? 'Cancelled.' : err.name === 'AbortError' ? 'Timed out. Increase the timeout or try a smaller model.' : err.message;
       }
       await update();
@@ -450,12 +492,13 @@ export function createServer({ stateDir = dataDir } = {}) {
       const response = await guardedAsk(settings, run.model, [
         { role: 'system', content: 'You are the Coordinator for Agent Yard. Synthesize independent agent responses into one clear, actionable answer. Start with the recommended outcome, reconcile disagreements, flag unresolved uncertainty, and give concrete next steps. Do not invent facts or claim work was performed.' },
         { role: 'user', content: `Mission: ${run.task}\n\nCurrent round request: ${round.prompt}\n\nAgent responses:\n${synthesisContext}` }
-      ], signal);
+      ], signal, run);
       round.coordinator.answer = response.content;
       round.coordinator.metrics = response.metrics;
       round.coordinator.status = 'complete';
     } catch (err) {
       round.coordinator.status = signal.aborted ? 'cancelled' : 'error';
+      if (err.budgetExceeded) run.budgetStopped = err.message;
       round.coordinator.answer = signal.aborted ? 'Cancelled.' : err.name === 'AbortError' ? 'Timed out. Increase the timeout or try a smaller model.' : err.message;
     }
     round.status = signal.aborted ? 'cancelled' : round.agents.some((agent) => agent.status === 'error') || round.coordinator.status === 'error' ? 'partial' : 'complete';
@@ -478,7 +521,7 @@ export function createServer({ stateDir = dataDir } = {}) {
             : role === 'reviewer'
               ? 'Review the test outcome and implementation. Output only valid JSON: {"pass":boolean,"feedback":"reason"}.'
               : 'Provide a concise implementation plan.' },
-             { role: 'user', content: prompt }], controller.signal);
+             { role: 'user', content: prompt }], controller.signal, run);
           run.modelCalls ||= [];
           run.modelCalls.push({ role, model: run.models[role] || run.model,
             at: new Date().toISOString(), ...response.metrics });
@@ -632,7 +675,7 @@ export function createServer({ stateDir = dataDir } = {}) {
           item.autonomous === autonomous && item.maxCycles === maxCycles &&
           JSON.stringify(item.models) === JSON.stringify(selectedModels));
         if (duplicate) return json(res, 202, { run: duplicate, deduplicated: true });
-        const run = { id: randomUUID(), task, model, models: selectedModels, preset, autonomous, maxCycles, status: 'running', createdAt: new Date().toISOString(), agents: [], coordinator: null, rounds: [], progress: { completed: 0, total: 4, message: 'Starting crew…' } };
+        const run = { id: randomUUID(), task, model, models: selectedModels, preset, autonomous, maxCycles, status: 'running', createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), agents: [], coordinator: null, rounds: [], progress: { completed: 0, total: 4, message: 'Starting crew…' } };
         const first = { number: 1, prompt: task, agents: [], coordinator: null, status: 'queued', createdAt: run.createdAt };
         run.rounds.push(first);
         runs.unshift(run); runs.splice(30); await saveRuns();

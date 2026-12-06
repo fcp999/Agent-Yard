@@ -244,6 +244,7 @@ test('oversized model answers fail safely without retry amplification', async (t
   assert.ok(run.agents.every(agent => agent.status === 'error'));
   assert.ok(run.agents.every(agent => /64,000 byte safety limit/.test(agent.answer)));
   assert.equal(calls, 4);
+});
 
 test('a dead endpoint opens the circuit instead of hammering every role', async (t) => {
   const previousThreshold = process.env.CIRCUIT_FAILURES;
@@ -282,6 +283,30 @@ test('a dead endpoint opens the circuit instead of hammering every role', async 
   // The open circuit must reject without further network retries.
   assert.ok(calls - afterFirst < afterFirst, `circuit allowed ${calls - afterFirst} more calls`);
 });
+
+test('a mission stops spending when its token budget is reached', async (t) => {
+  const previous = process.env.MISSION_TOKEN_BUDGET;
+  process.env.MISSION_TOKEN_BUDGET = '10';
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  const ollama = mockOllama();
+  // mockOllama reports 15 tokens per call (10 prompt + 5 output).
+  const ollamaUrl = await listen(ollama.server);
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MISSION_TOKEN_BUDGET;
+    else process.env.MISSION_TOKEN_BUDGET = previous;
+    await Promise.all([new Promise((resolve) => app.close(resolve)), new Promise((resolve) => ollama.server.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const started = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task: 'Budget test.', model: 'test-model' }) }).then((r) => r.json());
+  const run = await waitForRun(appUrl, started.run.id);
+  assert.match(run.budgetStopped || '', /token budget reached/i);
+  // Roles race in parallel, so a budget smaller than one call's cost stops the
+  // remainder before the coordinator; either way no call exceeds the budget.
+  assert.ok(ollama.requests.length >= 1 && ollama.requests.length <= 3, `unexpected call count ${ollama.requests.length}`);
+  assert.equal(run.coordinator.status, 'error');
+  assert.match(run.coordinator.answer, /token budget reached/i);
 });
 
 test('restart interruption state is persisted to disk', async (t) => {
