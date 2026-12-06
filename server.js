@@ -122,7 +122,9 @@ async function askModel(settings, model, messages, signal) {
   signal?.addEventListener('abort', cancel, { once: true });
   try {
     let lastError;
+    let attempts = 0;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      attempts = attempt;
       try {
         const base = normalizeEndpoint(settings.endpoint);
         let res = await fetch(`${base}/api/chat`, {
@@ -150,7 +152,22 @@ async function askModel(settings, model, messages, signal) {
           ? data.message?.content
           : data.choices?.[0]?.message?.content;
         if (!answer) throw new Error('The model returned an empty response.');
-        return answer;
+        const promptTokens = dialect === 'ollama' ? data.prompt_eval_count : data.usage?.prompt_tokens;
+        const outputTokens = dialect === 'ollama' ? data.eval_count : data.usage?.completion_tokens;
+        const totalTokens = dialect === 'ollama'
+          ? (Number.isFinite(promptTokens) && Number.isFinite(outputTokens) ? promptTokens + outputTokens : null)
+          : data.usage?.total_tokens;
+        const milliseconds = value => Number.isFinite(value) ? Math.round(value / 1e6 * 1000) / 1000 : null;
+        return { content: answer, metrics: {
+          api: dialect === 'ollama' ? '/api/chat' : '/v1/chat/completions',
+          attempts,
+          promptTokens: Number.isFinite(promptTokens) ? promptTokens : null,
+          outputTokens: Number.isFinite(outputTokens) ? outputTokens : null,
+          totalTokens: Number.isFinite(totalTokens) ? totalTokens : null,
+          totalDurationMs: dialect === 'ollama' ? milliseconds(data.total_duration) : null,
+          loadDurationMs: dialect === 'ollama' ? milliseconds(data.load_duration) : null,
+          evalDurationMs: dialect === 'ollama' ? milliseconds(data.eval_duration) : null,
+        } };
       } catch (error) {
         if (controller.signal.aborted) throw error;
         lastError = error;
@@ -230,10 +247,12 @@ export function createServer({ stateDir = dataDir } = {}) {
       agent.status = 'running';
       await update();
       try {
-        agent.answer = await askModel(settings, agent.model, [
+        const response = await askModel(settings, agent.model, [
           { role: 'system', content: `${role.prompt}\n\nYou are the ${role.name} in a local multi-agent workbench. Be direct and useful. Do not claim to have changed files or run commands.` },
           { role: 'user', content: round.prompt }
         ], signal);
+        agent.answer = response.content;
+        agent.metrics = response.metrics;
         agent.status = 'complete';
       } catch (err) {
         agent.status = signal.aborted ? 'cancelled' : 'error';
@@ -249,10 +268,12 @@ export function createServer({ stateDir = dataDir } = {}) {
     round.coordinator = { name: 'Coordinator', model: run.model, status: 'running', answer: '' };
     await update();
     try {
-      round.coordinator.answer = await askModel(settings, run.model, [
+      const response = await askModel(settings, run.model, [
         { role: 'system', content: 'You are the Coordinator for Agent Yard. Synthesize independent agent responses into one clear, actionable answer. Start with the recommended outcome, reconcile disagreements, flag unresolved uncertainty, and give concrete next steps. Do not invent facts or claim work was performed.' },
         { role: 'user', content: `Mission: ${run.task}\n\nCurrent round request: ${round.prompt}\n\nAgent responses:\n${synthesisContext}` }
       ], signal);
+      round.coordinator.answer = response.content;
+      round.coordinator.metrics = response.metrics;
       round.coordinator.status = 'complete';
     } catch (err) {
       round.coordinator.status = signal.aborted ? 'cancelled' : 'error';
@@ -271,13 +292,20 @@ export function createServer({ stateDir = dataDir } = {}) {
       if (run.preset === 'coding' && run.autonomous) {
         round.status = 'running';
         const roles = presets.coding.roles;
-        const generate = (role, prompt) => askModel(settings, run.models[role] || run.model,
-          [{ role: 'system', content: role === 'builder'
+        const generate = async (role, prompt) => {
+          const response = await askModel(settings, run.models[role] || run.model,
+            [{ role: 'system', content: role === 'builder'
             ? 'You write complete small source files. Output only valid JSON with files and notes. Never use markdown.'
             : role === 'reviewer'
               ? 'Review the test outcome and implementation. Output only valid JSON: {"pass":boolean,"feedback":"reason"}.'
               : 'Provide a concise implementation plan.' },
-           { role: 'user', content: prompt }], controller.signal);
+             { role: 'user', content: prompt }], controller.signal);
+          run.modelCalls ||= [];
+          run.modelCalls.push({ role, model: run.models[role] || run.model,
+            at: new Date().toISOString(), ...response.metrics });
+          await saveRun(run);
+          return response.content;
+        };
         const result = await develop({ task: round.prompt, id: run.id, workspaces, generate,
           signal: controller.signal, cycles: run.maxCycles || 3,
           onProgress: async entry => {

@@ -34,7 +34,7 @@ function mockOllama({ delay = 0 } = {}) {
       requests.push(body);
       const answer = body.messages[0].content.includes('Coordinator') ? `Synthesis ${requests.length}` : `Answer ${requests.length}`;
       return setTimeout(() => {
-        if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ message: { content: answer } })); }
+        if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ message: { content: answer }, prompt_eval_count: 10, eval_count: 5, total_duration: 2_000_000, load_duration: 250_000, eval_duration: 1_000_000 })); }
       }, delay);
     }
     res.writeHead(404).end();
@@ -74,6 +74,9 @@ test('mission runs three preset roles, synthesizes, supports follow-up, and save
   assert.equal(first.preset, 'coding');
   assert.equal(first.agents.length, 3);
   assert.equal(first.rounds[0].coordinator.status, 'complete');
+  assert.equal(first.agents[0].metrics.promptTokens, 10);
+  assert.equal(first.agents[0].metrics.outputTokens, 5);
+  assert.equal(first.agents[0].metrics.totalDurationMs, 2);
   assert.equal(ollama.requests.length, 4);
   assert.match(first.agents.map((agent) => agent.name).join(' '), /Planner Builder Tester/);
   assert.deepEqual(new Set(ollama.requests.slice(0, 3).map((request) => request.model)), new Set(['planner:latest', 'coder:latest', 'critic:latest']));
@@ -158,6 +161,7 @@ test('transient model errors are retried and recover', async (t) => {
   const run = await waitForRun(appUrl, started.run.id);
   assert.equal(run.status, 'complete');
   assert.equal(calls, 5);
+  assert.ok(run.agents.some(agent => agent.metrics.attempts === 2));
 });
 
 test('restart interruption state is persisted to disk', async (t) => {
@@ -246,7 +250,7 @@ test('missions use OpenAI-compatible chat when Ollama chat is unavailable', asyn
       let raw = ''; for await (const chunk of req) raw += chunk;
       const request = JSON.parse(raw);
       assert.equal(request.model, 'cloud-model');
-      return res.end(JSON.stringify({ choices: [{ message: { content: `Compatible answer ${chatCalls}` } }] }));
+      return res.end(JSON.stringify({ choices: [{ message: { content: `Compatible answer ${chatCalls}` } }], usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } }));
     }
     res.statusCode = 404; res.end('{}');
   });
@@ -261,4 +265,6 @@ test('missions use OpenAI-compatible chat when Ollama chat is unavailable', asyn
   const run = await waitForRun(appUrl, started.run.id);
   assert.equal(run.status, 'complete');
   assert.equal(chatCalls, 4);
+  assert.equal(run.agents[0].metrics.api, '/v1/chat/completions');
+  assert.equal(run.agents[0].metrics.totalTokens, 10);
 });

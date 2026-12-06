@@ -35,6 +35,9 @@ the run is durably marked interrupted rather than left falsely running.
 Autonomous coding stops early when consecutive cycles produce identical files,
 test output, and review instead of consuming the full retry bound without
 progress.
+When an endpoint returns usage telemetry, Agent-Yard saves per-call API dialect,
+attempt count, token counts, and Ollama duration fields with the run and shows
+aggregate prompt/output tokens in the mission header.
 
 No prompt is sent anywhere except the Ollama endpoint you configured. Agent Yard does not sign in to provider accounts. Agents plan and review; they do not edit files, run shell commands, or stay running as background workers.
 

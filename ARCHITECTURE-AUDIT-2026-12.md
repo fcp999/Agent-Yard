@@ -26,6 +26,9 @@ and writes are atomic.
 - Autonomous development now stops after two consecutive cycles produce the
   same files, test result/output, and reviewer verdict instead of burning every
   configured cycle on duplicate work.
+- Role/coordinator results now retain API dialect, attempt count, prompt/output
+  tokens, and Ollama total/load/evaluation durations when the endpoint returns
+  them. The UI aggregates visible token counts per run.
 - Failure-injection coverage grew from 7 to 10 passing tests: transient 503
   recovery, duplicate active submission, and durable restart interruption.
 
@@ -165,8 +168,9 @@ and writes are atomic.
   expose current endpoint/model and last durable checkpoint.
 - Stream or poll append-only events instead of repeatedly transferring complete
   growing answers. Keep the final run snapshot for simple clients.
-- Report token counts and model durations returned by Ollama (`prompt_eval_count`,
-  `eval_count`, load/eval durations) per call and aggregate per mission.
+- Token counts and model durations returned by Ollama/OpenAI-compatible APIs are
+  now retained per call and token counts are aggregated in the UI. Add
+  time-to-first-token after streaming support is introduced.
 
 ### Model benchmarking
 

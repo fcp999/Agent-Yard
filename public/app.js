@@ -80,7 +80,14 @@ function renderRun(run, scroll = false) {
   $('#workspace-section').hidden = false;
   if (changedMission) void refreshWorkspace().catch(e => { $('#workspace-status').textContent = e.message; });
   const usedModels = [...new Set([...(run.agents || []).map((agent) => agent.model), run.model].filter(Boolean))];
-  $('#run-meta').textContent = `${presetList.find((preset) => preset.id === run.preset)?.name || 'General'} crew · ${usedModels.join(', ')} · ${new Date(run.createdAt).toLocaleString()}`;
+  const metricsList = [
+    ...(run.rounds || []).flatMap(round => [...(round.agents || []), round.coordinator].filter(item => item?.metrics).map(item => item.metrics)),
+    ...(run.modelCalls || []),
+  ];
+  const promptTokens = metricsList.reduce((sum, metrics) => sum + (metrics.promptTokens || 0), 0);
+  const outputTokens = metricsList.reduce((sum, metrics) => sum + (metrics.outputTokens || 0), 0);
+  const tokenLabel = promptTokens || outputTokens ? ` · ${promptTokens.toLocaleString()} prompt / ${outputTokens.toLocaleString()} output tokens` : '';
+  $('#run-meta').textContent = `${presetList.find((preset) => preset.id === run.preset)?.name || 'General'} crew · ${usedModels.join(', ')}${tokenLabel} · ${new Date(run.createdAt).toLocaleString()}`;
   $('#run-status').textContent = run.status.toUpperCase();
   $('#run-status').style.color = ['complete', 'partial'].includes(run.status) ? 'var(--lime)' : run.status === 'running' || run.status === 'cancelling' ? '#b5d1ff' : '#ffb582';
   const progress = run.progress || { completed: 0, total: 4, message: run.status };
@@ -92,13 +99,17 @@ function renderRun(run, scroll = false) {
     const label = document.createElement('h3'); label.className = 'round-title'; label.textContent = `Round ${round.number}${round.number === 1 ? ' · Original mission' : ' · Follow-up'}`; grid.append(label);
     for (const agent of round.agents || []) {
       const article = document.createElement('article'); article.className = 'result-card';
-      const title = document.createElement('h3'); title.textContent = `${agent.name} · ${agent.model || run.model} · ${agent.status.toUpperCase()}`;
+      const title = document.createElement('h3');
+      const metrics = agent.metrics ? ` · ${agent.metrics.api} · ${agent.metrics.attempts} attempt${agent.metrics.attempts === 1 ? '' : 's'}` : '';
+      title.textContent = `${agent.name} · ${agent.model || run.model} · ${agent.status.toUpperCase()}${metrics}`;
       const answer = document.createElement('div'); answer.className = `answer ${statusClass(agent.status)}`; answer.textContent = agent.answer || (agent.status === 'running' ? 'Working…' : 'Waiting to start…');
       article.append(title, answer); grid.append(article);
     }
     if (round.coordinator) {
       const article = document.createElement('article'); article.className = 'result-card coordinator-card';
-      const title = document.createElement('h3'); title.textContent = `Coordinator · ${round.coordinator.model || run.model} · ${round.coordinator.status.toUpperCase()}`;
+      const title = document.createElement('h3');
+      const metrics = round.coordinator.metrics ? ` · ${round.coordinator.metrics.api} · ${round.coordinator.metrics.attempts} attempt${round.coordinator.metrics.attempts === 1 ? '' : 's'}` : '';
+      title.textContent = `Coordinator · ${round.coordinator.model || run.model} · ${round.coordinator.status.toUpperCase()}${metrics}`;
       const answer = document.createElement('div'); answer.className = `answer ${statusClass(round.coordinator.status)}`; answer.textContent = round.coordinator.answer || (round.coordinator.status === 'running' ? 'Reconciling the crew’s responses…' : 'Waiting for crew responses…');
       article.append(title, answer); grid.append(article);
     }
