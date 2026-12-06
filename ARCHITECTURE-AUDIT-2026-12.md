@@ -35,8 +35,12 @@ and writes are atomic.
 - Individual model answers are capped at 64,000 UTF-8 bytes before persistence
   or coordinator reuse. Oversized successful responses are permanent safety
   failures and are not retried, preventing fourfold amplification.
-- Failure-injection coverage grew from 7 to 10 passing tests: transient 503
-  recovery, duplicate active submission, and durable restart interruption.
+- Malformed builder or reviewer JSON fails closed without writing files or
+  reporting a false completion. Harmless code fences and surrounding prose are
+  tolerated; a reviewer `pass` still cannot turn failing tests into a complete
+  run.
+- Failure-injection coverage grew to 17 passing tests: transient 503 recovery,
+  duplicate active submission, and durable restart interruption.
 
 ## Findings by mission area
 
@@ -209,7 +213,7 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 14 tests pass, including cancellation, history clearing during active
+Expected: 17 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
 model discovery/chat fallback (including a hung primary route), autonomous
 no-progress termination, oversized-answer containment, path

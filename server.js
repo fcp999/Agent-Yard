@@ -94,7 +94,12 @@ export async function fetchModels(settings, { routeTimeoutMs = 6000, totalTimeou
           diagnostics.push(route + ': HTTP ' + response.status);
           continue;
         }
-        const content = await response.json();
+        let content;
+        try {
+          content = await response.json();
+        } catch {
+          throw new Error(route + ' returned non-JSON content.');
+        }
         const found = route === '/api/tags'
           ? (Array.isArray(content.models) ? content.models : []).map(m => ({
               id: m.name || m.model, name: m.name || m.model, size: m.details?.parameter_size || ''
@@ -145,7 +150,12 @@ async function askModel(settings, model, messages, signal) {
             body: JSON.stringify({ model, messages, stream: false, temperature: 0.35 })
           });
         }
-        const data = await res.json().catch(() => ({}));
+        let data;
+        try {
+          data = await res.json();
+        } catch {
+          throw new Error(`The endpoint returned a non-JSON response (HTTP ${res.status}).`);
+        }
         if (!res.ok) {
           const remoteError = typeof data.error === 'string' ? data.error : data.error?.message;
           const error = new Error(remoteError || `Model call failed (${res.status}).`);
