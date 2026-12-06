@@ -32,6 +32,9 @@ Transient network, HTTP 408/429, and server-side model failures are retried with
 a short bounded backoff. Identical submissions reuse an active mission instead
 of launching duplicate model work. If the service restarts during a mission,
 the run is durably marked interrupted rather than left falsely running.
+Autonomous coding stops early when consecutive cycles produce identical files,
+test output, and review instead of consuming the full retry bound without
+progress.
 
 No prompt is sent anywhere except the Ollama endpoint you configured. Agent Yard does not sign in to provider accounts. Agents plan and review; they do not edit files, run shell commands, or stay running as background workers.
 

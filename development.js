@@ -1,6 +1,7 @@
 // Executes a finite plan/build/test/review cycle with the existing workspace API.
 export async function develop({ task, id, workspaces, generate, onProgress, signal, cycles = 3 }) {
   const history = [];
+  let previousSignature = null;
   const plan = await generate('architect', task);
   for (let attempt = 1; attempt <= Math.min(5, cycles); attempt++) {
     if (signal.aborted) throw new Error('Mission cancelled');
@@ -27,6 +28,17 @@ export async function develop({ task, id, workspaces, generate, onProgress, sign
     history.push(entry);
     await onProgress(entry);
     if (result.status === 'complete' && review.pass === true) return { status: 'complete', plan, history };
+    const signature = JSON.stringify({
+      files: obj.files.map(file => [file.path, file.content]).sort(([a], [b]) => a.localeCompare(b)),
+      test: result.status,
+      testOutput: result.result,
+      review,
+    });
+    if (signature === previousSignature) {
+      entry.noProgress = true;
+      return { status: 'stalled', reason: 'Two consecutive cycles produced identical files, test output, and review.', plan, history };
+    }
+    previousSignature = signature;
   }
   return { status: 'needs-review', plan, history };
 }

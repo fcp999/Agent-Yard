@@ -23,6 +23,9 @@ and writes are atomic.
   state.
 - Execution now matches discovery: an endpoint discovered through `/v1/models`
   can run through `/v1/chat/completions` when `/api/chat` returns 404/405.
+- Autonomous development now stops after two consecutive cycles produce the
+  same files, test result/output, and reviewer verdict instead of burning every
+  configured cycle on duplicate work.
 - Failure-injection coverage grew from 7 to 10 passing tests: transient 503
   recovery, duplicate active submission, and durable restart interruption.
 
@@ -113,9 +116,9 @@ and writes are atomic.
   autonomous development has at most five cycles. These are useful hard bounds.
 - There is no mission wall-clock budget, cumulative token/output budget, maximum
   repeated failure signature, or no-progress detector.
-- Define progress as a new artifact hash, changed test outcome, resolved finding,
-  or new evidence. Stop when consecutive cycles produce the same files and same
-  failure signature.
+- Progress now requires changed file content, test outcome/output, or reviewer
+  result between consecutive autonomous cycles. Persist the signature with the
+  execution checkpoint so the same guard survives a service restart.
 - Record abort reason separately as timeout, user cancellation, budget, duplicate,
   circuit open, or no progress.
 
@@ -194,6 +197,7 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 11 tests pass, including cancellation, history clearing during active
+Expected: 12 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
-model discovery/chat fallback, path isolation, and command allowlisting.
+model discovery/chat fallback, autonomous no-progress termination, path
+isolation, and command allowlisting.

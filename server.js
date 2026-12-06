@@ -289,7 +289,11 @@ export function createServer({ stateDir = dataDir } = {}) {
         run.development = result;
         round.agents = [];
         round.coordinator = { name: 'Coordinator', model: run.model, status: 'complete',
-          answer: result.status === 'complete' ? 'Build and tests passed reviewer check. Inspect mission workspace.' : 'Development stopped after bounded retries. Inspect the execution log.' };
+          answer: result.status === 'complete'
+            ? 'Build and tests passed reviewer check. Inspect mission workspace.'
+            : result.status === 'stalled'
+              ? 'Development stopped because consecutive cycles made no progress. Inspect the repeated failure and change the plan or constraints.'
+              : 'Development stopped after bounded retries. Inspect the execution log.' };
         run.agents = round.agents; run.coordinator = round.coordinator;
         round.status = result.status === 'complete' ? 'complete' : 'partial';
         run.status = round.status; run.finishedAt = new Date().toISOString();
