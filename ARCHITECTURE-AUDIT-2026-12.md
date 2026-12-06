@@ -39,7 +39,11 @@ and writes are atomic.
   reporting a false completion. Harmless code fences and surrounding prose are
   tolerated; a reviewer `pass` still cannot turn failing tests into a complete
   run.
-- Failure-injection coverage grew to 17 passing tests: transient 503 recovery,
+- Interrupted missions now expose `POST /api/runs/:id/resume`: only roles that
+  did not complete are re-run, completed answers are preserved, and a completed
+  or already-running mission is rejected. The UI shows the control only while
+  the mission is interrupted.
+- Failure-injection coverage grew to 19 passing tests: transient 503 recovery,
   duplicate active submission, and durable restart interruption.
 
 ## Findings by mission area
@@ -213,8 +217,8 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 17 tests pass, including cancellation, history clearing during active
+Expected: 19 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
 model discovery/chat fallback (including a hung primary route), autonomous
 no-progress termination, oversized-answer containment, path
-isolation, and command allowlisting.
+isolation, resume-only-unfinished-roles, and command allowlisting.

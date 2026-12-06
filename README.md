@@ -66,6 +66,9 @@ Allowed commands: `node --test`, `npm test`, `git status --short`, and `git diff
 ### Workspace API
 
 - `GET /api/runs/:id/workspace` returns files and approval tickets.
+- `POST /api/runs/:id/resume` re-runs only the latest round's unfinished roles
+  and coordinator after an interruption. Completed role answers are preserved;
+  an already-running mission or a completed mission is rejected.
 - `GET /api/runs/:id/workspace/file?path=src/file.txt` reads a text file.
 - `POST /api/runs/:id/workspace/actions` accepts `{"action":"write","path":"src/file.txt","content":"hello"}` or `{"action":"command","command":"node-test"}`.
 - `POST /api/runs/:id/workspace/approvals/:ticketId` accepts `{"approve":true}` or `{"approve":false}`.

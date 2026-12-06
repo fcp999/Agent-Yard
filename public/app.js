@@ -118,6 +118,7 @@ function renderRun(run, scroll = false) {
   $('#round-actions').hidden = !canContinue;
   $('#follow-up-button').disabled = !!activeRunId;
   $('#cancel-run').hidden = !['running', 'cancelling'].includes(run.status);
+  $('#resume-run').hidden = run.status !== 'interrupted';
   launch.disabled = !!activeRunId;
   launch.querySelector('span').textContent = activeRunId ? 'Crew is thinking…' : 'Launch the crew';
   const liveAgents = (run.agents || []);
@@ -192,6 +193,20 @@ launch.addEventListener('click', async () => {
 $('#cancel-run').addEventListener('click', async () => {
   if (!activeRunId) return;
   try { await api(`/api/runs/${activeRunId}/cancel`, { method: 'POST', body: '{}' }); } catch (err) { errorBox.textContent = err.message; errorBox.hidden = false; }
+});
+
+$('#resume-run').addEventListener('click', async () => {
+  if (!selectedRun || selectedRun.status !== 'interrupted') return;
+  const button = $('#resume-run');
+  button.disabled = true; button.textContent = 'Resuming unfinished roles…';
+  try {
+    await api('/api/runs/' + encodeURIComponent(selectedRun.id) + '/resume', { method: 'POST', body: '{}' });
+    await watchRun(selectedRun.id);
+  } catch (err) {
+    errorBox.textContent = err.message; errorBox.hidden = false;
+  } finally {
+    button.disabled = false; button.textContent = 'Resume unfinished roles';
+  }
 });
 
 $('#follow-up-button').addEventListener('click', async () => {

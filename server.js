@@ -224,6 +224,20 @@ export function createServer({ stateDir = dataDir } = {}) {
         run.status = 'interrupted';
         run.error = 'Server restarted. Previous model calls were interrupted; start a follow-up or new mission.';
         run.finishedAt = new Date().toISOString();
+        // The round is the unit that carries role state; marking only the run
+        // leaves an active round that can be mistaken for resumable work.
+        for (const round of run.rounds || []) {
+          if (['running', 'cancelling', 'queued'].includes(round.status)) {
+            round.status = 'interrupted';
+            round.interruptedAt = run.finishedAt;
+            for (const agent of round.agents || []) {
+              if (['running', 'queued'].includes(agent.status)) agent.status = 'interrupted';
+            }
+            if (round.coordinator && ['running', 'queued'].includes(round.coordinator.status)) {
+              round.coordinator.status = 'interrupted';
+            }
+          }
+        }
         changed = true;
       }
     }
@@ -243,6 +257,77 @@ export function createServer({ stateDir = dataDir } = {}) {
     runs.splice(30);
     await saveRuns();
   }
+
+
+  // Re-run only the roles that never completed. Used after an interruption to
+  // avoid paying again for successful role calls. A role whose call was cut off
+  // has no reliable result, so it is treated as unfinished; completed roles are
+  // preserved verbatim.
+  async function resumeInterruptedRound(run) {
+    const round = (run.rounds || []).at(-1);
+    if (!round || round.status !== 'interrupted') {
+      throw Object.assign(new Error('Only the latest interrupted round can be resumed.'), { status: 409 });
+    }
+    const existing = round.agents || [];
+    const unfinished = existing.filter((agent) => agent.status !== 'complete');
+    if (!unfinished.length && round.coordinator?.status === 'complete') {
+      run.status = 'complete'; run.finishedAt = new Date().toISOString();
+      await saveRun(run);
+      return run;
+    }
+    const controller = new AbortController();
+    controllers.set(run.id, controller);
+    round.status = 'running';
+    round.resumedAt = new Date().toISOString();
+    round.resumeCount = (round.resumeCount || 0) + 1;
+    run.status = 'running'; run.error = null; run.finishedAt = null;
+    await saveRun(run);
+    try {
+      const settings = await getSettings(stateDir);
+      const preset = presets[run.preset] || presets.general;
+      await Promise.all(unfinished.map(async (agent) => {
+        if (controller.signal.aborted) return;
+        const role = preset.roles.find((item) => item.id === agent.id) || agent;
+        agent.status = 'running'; agent.answer = '';
+        await saveRun(run);
+        try {
+          const response = await askModel(settings, agent.model, [
+            { role: 'system', content: `${role.prompt}\n\nYou are the ${role.name} in a local multi-agent workbench. Be direct and useful. Do not claim to have changed files or run commands.` },
+            { role: 'user', content: round.prompt }
+          ], controller.signal);
+          agent.answer = response.content; agent.metrics = response.metrics; agent.status = 'complete';
+        } catch (err) {
+          agent.status = controller.signal.aborted ? 'cancelled' : 'error';
+          agent.answer = controller.signal.aborted ? 'Cancelled.' : err.name === 'AbortError' ? 'Timed out. Increase the timeout or try a smaller model.' : err.message;
+        }
+        await saveRun(run);
+      }));
+      if (!controller.signal.aborted) {
+        const synthesisContext = round.agents.map((agent) => `## ${agent.name} (${agent.status})\n${agent.answer}`).join('\n\n');
+        round.coordinator = round.coordinator?.status === 'complete' && round.coordinator.answer
+          ? round.coordinator
+          : { name: 'Coordinator', model: run.model, status: 'running', answer: '' };
+        await saveRun(run);
+        if (round.coordinator.status !== 'complete') {
+          try {
+            const response = await askModel(settings, run.model, [
+              { role: 'system', content: 'You are the Coordinator for Agent Yard. Synthesize independent agent responses into one clear, actionable answer. Start with the recommended outcome, reconcile disagreements, flag unresolved uncertainty, and give concrete next steps. Do not invent facts or claim work was performed.' },
+              { role: 'user', content: `Mission: ${run.task}\n\nCurrent round request: ${round.prompt}\n\nAgent responses:\n${synthesisContext}` }
+            ], controller.signal);
+            round.coordinator.answer = response.content; round.coordinator.metrics = response.metrics; round.coordinator.status = 'complete';
+          } catch (err) {
+            round.coordinator.status = controller.signal.aborted ? 'cancelled' : 'error';
+            round.coordinator.answer = controller.signal.aborted ? 'Cancelled.' : err.name === 'AbortError' ? 'Timed out. Increase the timeout or try a smaller model.' : err.message;
+          }
+        }
+        round.status = round.agents.some((agent) => agent.status === 'error') || round.coordinator.status === 'error' ? 'partial' : 'complete';
+        run.status = round.status; run.finishedAt = new Date().toISOString();
+      }
+      await saveRun(run);
+      return run;
+    } finally { controllers.delete(run.id); }
+  }
+
   async function getRun(id) { return (await getRuns()).find((run) => run.id === id); }
 
   async function executeRound(run, round, preset, settings, signal) {
@@ -412,11 +497,26 @@ export function createServer({ stateDir = dataDir } = {}) {
         if (controller) { controller.abort(); run.status = 'cancelling'; await saveRun(run); }
         return json(res, 200, { run });
       }
+      const resumeMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/resume$/);
+      if (req.method === 'POST' && resumeMatch) {
+        const run = await getRun(resumeMatch[1]);
+        if (!run) return json(res, 404, { error: 'Mission not found.' });
+        if (controllers.has(run.id)) return json(res, 409, { error: 'This mission is already running.' });
+        try {
+          await resumeInterruptedRound(run);
+        } catch (err) {
+          return json(res, err.status || 500, { error: err.message });
+        }
+        if (!['running', 'cancelling'].includes(run.status)) return json(res, 200, { run });
+        return json(res, 202, { run });
+      }
       const followMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/follow-up$/);
       if (req.method === 'POST' && followMatch) {
         const run = await getRun(followMatch[1]);
         if (!run) return json(res, 404, { error: 'Mission not found.' });
-        if (controllers.has(run.id) || !['complete', 'partial'].includes(run.status)) return json(res, 409, { error: 'Wait for the current round to finish first.' });
+        if (controllers.has(run.id) || !['complete', 'partial'].includes(run.status)) {
+          return json(res, 409, { error: run.status === 'interrupted' ? 'This mission was interrupted. Resume it before sending a follow-up.' : 'Wait for the current round to finish first.' });
+        }
         if (run.rounds.length >= 4) return json(res, 400, { error: 'A mission can have up to four rounds.' });
         const input = await bodyJson(req);
         const prompt = String(input.prompt || '').trim();

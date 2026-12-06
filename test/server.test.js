@@ -203,6 +203,63 @@ test('restart interruption state is persisted to disk', async (t) => {
   await new Promise(resolve => app.close(resolve));
 });
 
+test('resume re-runs only unfinished roles and preserves completed answers', async (t) => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  const ollama = mockOllama();
+  const ollamaUrl = await listen(ollama.server);
+  const app = createServer({ stateDir });
+  const appUrl = await listen(app);
+  t.after(async () => {
+    await Promise.all([new Promise((resolve) => app.close(resolve)), new Promise((resolve) => ollama.server.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const interrupted = {
+    id: '12345678-1234-1234-1234-123456789abc', task: 'Resume me.', model: 'test-model',
+    models: { architect: 'test-model', builder: 'test-model', reviewer: 'test-model' },
+    preset: 'general', status: 'interrupted', createdAt: new Date().toISOString(),
+    agents: [], coordinator: null,
+    rounds: [{
+      number: 1, prompt: 'Resume me.', status: 'interrupted',
+      agents: [
+        { id: 'architect', name: 'Architect', model: 'test-model', status: 'complete', answer: 'Architect already done.' },
+        { id: 'builder', name: 'Builder', model: 'test-model', status: 'interrupted', answer: '' },
+        { id: 'reviewer', name: 'Reviewer', model: 'test-model', status: 'interrupted', answer: '' },
+      ],
+      coordinator: null,
+    }],
+  };
+  await writeFile(path.join(stateDir, 'runs.json'), JSON.stringify([interrupted]));
+  const before = ollama.requests.length;
+  const resumed = await fetch(`${appUrl}/api/runs/${interrupted.id}/resume`, { method: 'POST' }).then((r) => r.json());
+  assert.ok(['running', 'complete'].includes(resumed.run.status));
+  const final = await waitForRun(appUrl, interrupted.id);
+  assert.equal(final.status, 'complete');
+  assert.equal(final.rounds[0].agents[0].answer, 'Architect already done.');
+  assert.ok(final.rounds[0].agents.slice(1).every((agent) => agent.status === 'complete'));
+  // Two roles + coordinator = three calls, not the full crew.
+  assert.equal(ollama.requests.length - before, 3);
+  assert.equal(final.rounds[0].resumeCount, 1);
+});
+
+test('resume is rejected for a completed mission', async (t) => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  const ollama = mockOllama();
+  const ollamaUrl = await listen(ollama.server);
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  t.after(async () => {
+    await Promise.all([new Promise((resolve) => app.close(resolve)), new Promise((resolve) => ollama.server.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const started = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task: 'Already done.', model: 'test-model' }) }).then((r) => r.json());
+  await waitForRun(appUrl, started.run.id);
+  const before = ollama.requests.length;
+  const response = await fetch(`${appUrl}/api/runs/${started.run.id}/resume`, { method: 'POST' });
+  assert.equal(response.status, 409);
+  assert.equal(ollama.requests.length, before);
+});
+
 test('clearing history during an active mission does not resurrect it', async (t) => {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
   const ollama = mockOllama({ delay: 100 }); const ollamaUrl = await listen(ollama.server);
