@@ -21,6 +21,8 @@ and writes are atomic.
 - Runs found active after restart are marked `interrupted` and that state is
   written back to disk, so every restart does not rediscover stale `running`
   state.
+- Execution now matches discovery: an endpoint discovered through `/v1/models`
+  can run through `/v1/chat/completions` when `/api/chat` returns 404/405.
 - Failure-injection coverage grew from 7 to 10 passing tests: transient 503
   recovery, duplicate active submission, and durable restart interruption.
 
@@ -28,10 +30,10 @@ and writes are atomic.
 
 ### Ollama connectivity and discovery
 
-- Discovery tries `/api/tags`, then `/v1/models`, while execution always uses
-  `/api/chat`. An OpenAI-compatible service may therefore pass discovery but fail
-  every mission. Persist the discovered API dialect and route chat accordingly,
-  or remove `/v1/models` fallback until `/v1/chat/completions` is supported.
+- Discovery tries `/api/tags`, then `/v1/models`; execution now falls back from
+  `/api/chat` to `/v1/chat/completions` on 404/405. Persisting the discovered
+  dialect would avoid one failed probe per call and enable dialect-specific
+  capability metadata.
 - A single 12-second controller covers both discovery routes. A slow first route
   can starve the fallback. Give each probe a bounded child timeout plus a total
   budget.
@@ -180,8 +182,8 @@ and writes are atomic.
 1. Persist an execution-event log and fixed-size worker queue with leases.
 2. Add per-role checkpoints, retry-synthesis, and resume-only-unfinished-role.
 3. Enforce global/per-endpoint concurrency and mission token/wall-clock budgets.
-4. Persist API dialect and support `/v1/chat/completions` consistently or remove
-   misleading discovery fallback.
+4. Persist the working API dialect to avoid a repeated 404 probe and expose it
+   in run telemetry.
 5. Add idempotency keys and retry/circuit telemetry to the UI.
 6. Add context hashing/delta selection and stable no-progress detection.
 7. Build the reproducible benchmark harness from captured model telemetry.
@@ -192,6 +194,6 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 10 tests pass, including cancellation, history clearing during active
+Expected: 11 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
-model discovery fallback, path isolation, and command allowlisting.
+model discovery/chat fallback, path isolation, and command allowlisting.

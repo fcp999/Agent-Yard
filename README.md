@@ -43,7 +43,11 @@ npm test
 
 ## Configuration
 
-The endpoint can be an Ollama server. Models are discovered from `/api/tags`; chat uses `/api/chat`. The settings API also accepts a model timeout from 20 to 600 seconds.
+The endpoint can be an Ollama server or an OpenAI-compatible service. Models are
+discovered from `/api/tags` with `/v1/models` as a fallback. Chat uses
+`/api/chat`, falling back to `/v1/chat/completions` only when the Ollama route is
+not implemented (HTTP 404/405). The settings API also accepts a model timeout
+from 20 to 600 seconds.
 
 ## Phase 2: mission workspaces (experimental)
 

@@ -232,3 +232,33 @@ test('connection probe reports endpoint and API, including OpenAI-compatible fal
   assert.match(details.error, /127\.0\.0\.1:1/);
   assert.match(details.error, /No models discovered/);
 });
+
+test('missions use OpenAI-compatible chat when Ollama chat is unavailable', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  let chatCalls = 0;
+  const mock = http.createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/tags') return res.end(JSON.stringify({ models: [] }));
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'cloud-model' }] }));
+    if (req.url === '/api/chat') { res.statusCode = 404; return res.end('{}'); }
+    if (req.url === '/v1/chat/completions') {
+      chatCalls += 1;
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      const request = JSON.parse(raw);
+      assert.equal(request.model, 'cloud-model');
+      return res.end(JSON.stringify({ choices: [{ message: { content: `Compatible answer ${chatCalls}` } }] }));
+    }
+    res.statusCode = 404; res.end('{}');
+  });
+  const ollamaUrl = await listen(mock);
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  t.after(async () => {
+    await Promise.all([new Promise(resolve => app.close(resolve)), new Promise(resolve => mock.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const started = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task: 'Use compatible chat.', model: 'cloud-model' }) }).then(r => r.json());
+  const run = await waitForRun(appUrl, started.run.id);
+  assert.equal(run.status, 'complete');
+  assert.equal(chatCalls, 4);
+});

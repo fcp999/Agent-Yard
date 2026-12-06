@@ -124,18 +124,31 @@ async function askModel(settings, model, messages, signal) {
     let lastError;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        const res = await fetch(`${normalizeEndpoint(settings.endpoint)}/api/chat`, {
+        const base = normalizeEndpoint(settings.endpoint);
+        let res = await fetch(`${base}/api/chat`, {
           method: 'POST', signal: controller.signal,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ model, messages, stream: false, options: { temperature: 0.35 } })
         });
+        let dialect = 'ollama';
+        if ([404, 405].includes(res.status)) {
+          dialect = 'openai';
+          res = await fetch(`${base}/v1/chat/completions`, {
+            method: 'POST', signal: controller.signal,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model, messages, stream: false, temperature: 0.35 })
+          });
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          const error = new Error(data.error || `Model call failed (${res.status}).`);
+          const remoteError = typeof data.error === 'string' ? data.error : data.error?.message;
+          const error = new Error(remoteError || `Model call failed (${res.status}).`);
           error.status = res.status;
           throw error;
         }
-        const answer = data.message?.content;
+        const answer = dialect === 'ollama'
+          ? data.message?.content
+          : data.choices?.[0]?.message?.content;
         if (!answer) throw new Error('The model returned an empty response.');
         return answer;
       } catch (error) {
