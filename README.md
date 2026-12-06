@@ -34,6 +34,11 @@ frees; queued missions make no model calls and can be cancelled before starting.
 An identical submission while a mission is still queued reuses that mission
 rather than queueing a duplicate.
 
+Repeated endpoint failures open a short circuit breaker (`CIRCUIT_FAILURES`,
+default 3; `CIRCUIT_COOLDOWN_MS`, default 60 s). While open, calls fail fast with
+"Endpoint paused…" instead of retrying a dead endpoint for every role, and the
+next successful call closes the circuit.
+
 Transient network, HTTP 408/429, and server-side model failures are retried with
 a short bounded backoff. Identical submissions reuse an active mission instead
 of launching duplicate model work. If the service restarts during a mission,

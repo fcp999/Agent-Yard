@@ -244,6 +244,44 @@ test('oversized model answers fail safely without retry amplification', async (t
   assert.ok(run.agents.every(agent => agent.status === 'error'));
   assert.ok(run.agents.every(agent => /64,000 byte safety limit/.test(agent.answer)));
   assert.equal(calls, 4);
+
+test('a dead endpoint opens the circuit instead of hammering every role', async (t) => {
+  const previousThreshold = process.env.CIRCUIT_FAILURES;
+  const previousCooldown = process.env.CIRCUIT_COOLDOWN_MS;
+  process.env.CIRCUIT_FAILURES = '2';
+  process.env.CIRCUIT_COOLDOWN_MS = '30000';
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  let calls = 0;
+  const ollama = http.createServer((req, res) => {
+    if (req.url === '/api/chat') {
+      calls += 1;
+      res.writeHead(503, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'upstream down' }));
+    }
+    res.statusCode = 404; res.end('{}');
+  });
+  const ollamaUrl = await listen(ollama);
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  t.after(async () => {
+    for (const [key, value] of [['CIRCUIT_FAILURES', previousThreshold], ['CIRCUIT_COOLDOWN_MS', previousCooldown]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await Promise.all([new Promise((resolve) => app.close(resolve)), new Promise((resolve) => ollama.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const launch = (task) => fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task, model: 'test-model' }) }).then((r) => r.json());
+  const first = await launch('Dead endpoint test.');
+  const firstRun = await waitForRun(appUrl, first.run.id);
+  assert.ok(firstRun.agents.every((agent) => /upstream down|paused/.test(agent.answer)));
+  const afterFirst = calls;
+  assert.ok(afterFirst >= 3, 'expected the first mission to attempt each role');
+  const second = await launch('Second mission against the dead endpoint.');
+  const secondRun = await waitForRun(appUrl, second.run.id);
+  assert.ok(secondRun.agents.some((agent) => /Endpoint paused/.test(agent.answer)), 'circuit did not open');
+  // The open circuit must reject without further network retries.
+  assert.ok(calls - afterFirst < afterFirst, `circuit allowed ${calls - afterFirst} more calls`);
+});
 });
 
 test('restart interruption state is persisted to disk', async (t) => {

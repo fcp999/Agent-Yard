@@ -124,7 +124,7 @@ export async function fetchModels(settings, { routeTimeoutMs = 6000, totalTimeou
   }
 }
 
-async function askModel(settings, model, messages, signal) {
+async function askModel(settings, model, messages, signal, breaker) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Math.max(20, Number(settings.timeoutSeconds) || 180) * 1000);
   const cancel = () => controller.abort();
@@ -175,6 +175,7 @@ async function askModel(settings, model, messages, signal) {
           ? (Number.isFinite(promptTokens) && Number.isFinite(outputTokens) ? promptTokens + outputTokens : null)
           : data.usage?.total_tokens;
         const milliseconds = value => Number.isFinite(value) ? Math.round(value / 1e6 * 1000) / 1000 : null;
+        breaker?.onSuccess();
         return { content: answer, metrics: {
           api: dialect === 'ollama' ? '/api/chat' : '/v1/chat/completions',
           attempts,
@@ -190,7 +191,10 @@ async function askModel(settings, model, messages, signal) {
         lastError = error;
         const transient = error.status === 408 || error.status === 429 ||
           (error.status >= 500 && error.status <= 599) || error.name === 'TypeError';
-        if (!transient || attempt === 3) throw error;
+        if (!transient || attempt === 3) {
+          if (transient) breaker?.onFailure(error);
+          throw error;
+        }
         await new Promise((resolve, reject) => {
           const retry = setTimeout(() => {
             controller.signal.removeEventListener('abort', stop);
@@ -206,6 +210,10 @@ async function askModel(settings, model, messages, signal) {
       }
     }
     throw lastError;
+  } catch (error) {
+    // A timeout that was not a caller cancellation is an endpoint failure.
+    if (error?.name === 'AbortError' && !signal?.aborted) breaker?.onFailure(error);
+    throw error;
   } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
 }
 
@@ -221,6 +229,29 @@ export function createServer({ stateDir = dataDir } = {}) {
   // launching more missions than the endpoint can serve queues them instead of
   // multiplying concurrent model calls. Slot count is configurable for tests.
   const maxConcurrentRounds = Math.max(1, Number(process.env.MAX_CONCURRENT_ROUNDS) || 3);
+  // Endpoint circuit breaker. Consecutive transport/5xx/timeout failures open the
+  // circuit for a cooldown, so a dead endpoint is not hammered by every role of
+  // every mission. One success closes it again.
+  const circuit = { failures: 0, openUntil: 0, lastError: null };
+  const circuitThreshold = Math.max(1, Number(process.env.CIRCUIT_FAILURES) || 3);
+  const circuitCooldownMs = Math.max(1000, Number(process.env.CIRCUIT_COOLDOWN_MS) || 60_000);
+  const breaker = {
+    onSuccess() { circuit.failures = 0; circuit.openUntil = 0; circuit.lastError = null; },
+    onFailure(error) {
+      circuit.failures += 1;
+      circuit.lastError = String(error?.message || error).slice(0, 160);
+      if (circuit.failures >= circuitThreshold) circuit.openUntil = Date.now() + circuitCooldownMs;
+    },
+  };
+  const guardedAsk = (settings, model, messages, signal) => {
+    if (circuit.openUntil > Date.now()) {
+      return Promise.reject(Object.assign(
+        new Error(`Endpoint paused after ${circuit.failures} consecutive failures until ${new Date(circuit.openUntil).toISOString()}.`),
+        { circuitOpen: true },
+      ));
+    }
+    return askModel(settings, model, messages, signal, breaker);
+  };
   const activeRounds = new Set();
   const waitingRounds = [];
   const pumpQueue = () => {
@@ -337,7 +368,7 @@ export function createServer({ stateDir = dataDir } = {}) {
         agent.status = 'running'; agent.answer = '';
         await saveRun(run);
         try {
-          const response = await askModel(settings, agent.model, [
+          const response = await guardedAsk(settings, agent.model, [
             { role: 'system', content: `${role.prompt}\n\nYou are the ${role.name} in a local multi-agent workbench. Be direct and useful. Do not claim to have changed files or run commands.` },
             { role: 'user', content: round.prompt }
           ], controller.signal);
@@ -356,7 +387,7 @@ export function createServer({ stateDir = dataDir } = {}) {
         await saveRun(run);
         if (round.coordinator.status !== 'complete') {
           try {
-            const response = await askModel(settings, run.model, [
+            const response = await guardedAsk(settings, run.model, [
               { role: 'system', content: 'You are the Coordinator for Agent Yard. Synthesize independent agent responses into one clear, actionable answer. Start with the recommended outcome, reconcile disagreements, flag unresolved uncertainty, and give concrete next steps. Do not invent facts or claim work was performed.' },
               { role: 'user', content: `Mission: ${run.task}\n\nCurrent round request: ${round.prompt}\n\nAgent responses:\n${synthesisContext}` }
             ], controller.signal);
@@ -395,7 +426,7 @@ export function createServer({ stateDir = dataDir } = {}) {
       agent.status = 'running';
       await update();
       try {
-        const response = await askModel(settings, agent.model, [
+        const response = await guardedAsk(settings, agent.model, [
           { role: 'system', content: `${role.prompt}\n\nYou are the ${role.name} in a local multi-agent workbench. Be direct and useful. Do not claim to have changed files or run commands.` },
           { role: 'user', content: round.prompt }
         ], signal);
@@ -416,7 +447,7 @@ export function createServer({ stateDir = dataDir } = {}) {
     round.coordinator = { name: 'Coordinator', model: run.model, status: 'running', answer: '' };
     await update();
     try {
-      const response = await askModel(settings, run.model, [
+      const response = await guardedAsk(settings, run.model, [
         { role: 'system', content: 'You are the Coordinator for Agent Yard. Synthesize independent agent responses into one clear, actionable answer. Start with the recommended outcome, reconcile disagreements, flag unresolved uncertainty, and give concrete next steps. Do not invent facts or claim work was performed.' },
         { role: 'user', content: `Mission: ${run.task}\n\nCurrent round request: ${round.prompt}\n\nAgent responses:\n${synthesisContext}` }
       ], signal);
@@ -441,7 +472,7 @@ export function createServer({ stateDir = dataDir } = {}) {
         round.status = 'running';
         const roles = presets.coding.roles;
         const generate = async (role, prompt) => {
-          const response = await askModel(settings, run.models[role] || run.model,
+          const response = await guardedAsk(settings, run.models[role] || run.model,
             [{ role: 'system', content: role === 'builder'
             ? 'You write complete small source files. Output only valid JSON with files and notes. Never use markdown.'
             : role === 'reviewer'

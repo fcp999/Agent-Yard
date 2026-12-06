@@ -47,7 +47,10 @@ and writes are atomic.
   (`MAX_CONCURRENT_ROUNDS`, default 3). Excess launches return `queued` without
   making model calls, queued missions can be cancelled before starting, and an
   identical submission queued behind the pool reuses the existing mission.
-- Failure-injection coverage grew to 21 passing tests: transient 503 recovery,
+- A per-endpoint circuit breaker opens after consecutive transport/5xx/timeout
+  failures (`CIRCUIT_FAILURES`, `CIRCUIT_COOLDOWN_MS`) and fails calls fast while
+  open, so a dead endpoint is not hammered once per role. One success closes it.
+- Failure-injection coverage grew to 22 passing tests: transient 503 recovery,
   duplicate active submission, durable restart interruption, and bounded-queue
   admission/cancellation.
 
@@ -222,7 +225,7 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 21 tests pass, including cancellation, history clearing during active
+Expected: 22 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
 model discovery/chat fallback (including a hung primary route), autonomous
 no-progress termination, oversized-answer containment, path
