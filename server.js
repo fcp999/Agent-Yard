@@ -217,6 +217,48 @@ export function createServer({ stateDir = dataDir } = {}) {
   let writeQueue = Promise.resolve();
   const controllers = new Map();
   const deletedRuns = new Set();
+  // Bounded execution queue. Every started round holds one of these slots, so
+  // launching more missions than the endpoint can serve queues them instead of
+  // multiplying concurrent model calls. Slot count is configurable for tests.
+  const maxConcurrentRounds = Math.max(1, Number(process.env.MAX_CONCURRENT_ROUNDS) || 3);
+  const activeRounds = new Set();
+  const waitingRounds = [];
+  const pumpQueue = () => {
+    while (activeRounds.size < maxConcurrentRounds && waitingRounds.length) {
+      const { run, round } = waitingRounds.shift();
+      if (deletedRuns.has(run.id)) continue;
+      acquireAndStart(run, round);
+    }
+  };
+  function acquireAndStart(run, round) {
+    activeRounds.add(run.id);
+    // startRound runs after the launcher's save, so its own status write is
+    // what becomes visible; never leave a stale queued snapshot in its place.
+    round.queue = { state: 'running', startedAt: new Date().toISOString() };
+    void startRound(run, round).finally(() => {
+      activeRounds.delete(run.id);
+      pumpQueue();
+    });
+  }
+  function enqueueRound(run, round) {
+    round.queue = { state: 'queued', queuedAt: new Date().toISOString() };
+    run.status = 'queued';
+    run.progress = { ...(run.progress || {}) };
+    waitingRounds.push({ run, round });
+    // Position is 1-based behind any round already waiting, excluding this one.
+    const position = waitingRounds.findIndex((item) => item.run.id === run.id) + 1;
+    round.queue.position = position;
+    run.progress.message = position <= maxConcurrentRounds
+      ? 'Waiting for a worker slot'
+      : `Queued: ${position - maxConcurrentRounds} mission(s) ahead`;
+    pumpQueue();
+  }
+  function cancelQueued(runId) {
+    for (let index = waitingRounds.length - 1; index >= 0; index -= 1) {
+      if (waitingRounds[index].run.id === runId) return waitingRounds.splice(index, 1)[0];
+    }
+    return null;
+  }
   const getRuns = () => (historyPromise ||= readJson(historyPath, []).then(runs => {
     let changed = false;
     for (const run of runs) {
@@ -275,6 +317,10 @@ export function createServer({ stateDir = dataDir } = {}) {
       await saveRun(run);
       return run;
     }
+    if (activeRounds.size >= maxConcurrentRounds) {
+      throw Object.assign(new Error('The worker pool is full; resume again when a slot frees.'), { status: 409 });
+    }
+    activeRounds.add(run.id);
     const controller = new AbortController();
     controllers.set(run.id, controller);
     round.status = 'running';
@@ -325,7 +371,7 @@ export function createServer({ stateDir = dataDir } = {}) {
       }
       await saveRun(run);
       return run;
-    } finally { controllers.delete(run.id); }
+    } finally { controllers.delete(run.id); activeRounds.delete(run.id); pumpQueue(); }
   }
 
   async function getRun(id) { return (await getRuns()).find((run) => run.id === id); }
@@ -495,6 +541,12 @@ export function createServer({ stateDir = dataDir } = {}) {
         if (!run) return json(res, 404, { error: 'Mission not found.' });
         const controller = controllers.get(run.id);
         if (controller) { controller.abort(); run.status = 'cancelling'; await saveRun(run); }
+        else if (cancelQueued(run.id)) {
+          const round = (run.rounds || []).at(-1);
+          if (round) { round.status = 'cancelled'; round.queue = { state: 'cancelled' }; }
+          run.status = 'cancelled'; run.finishedAt = new Date().toISOString();
+          await saveRun(run);
+        }
         return json(res, 200, { run });
       }
       const resumeMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/resume$/);
@@ -524,7 +576,7 @@ export function createServer({ stateDir = dataDir } = {}) {
         const previous = run.rounds.at(-1)?.coordinator?.answer || '';
         const round = { number: run.rounds.length + 1, prompt: `Follow-up request: ${prompt}\n\nPrevious coordinator summary:\n${previous}`, agents: [], coordinator: null, status: 'queued', createdAt: new Date().toISOString() };
         run.rounds.push(round); run.status = 'running'; run.finishedAt = null;
-        await saveRun(run); void startRound(run, round);
+        await saveRun(run); enqueueRound(run, round);
         return json(res, 202, { run });
       }
       const runMatch = url.pathname.match(/^\/api\/runs\/([^/]+)$/);
@@ -544,7 +596,7 @@ export function createServer({ stateDir = dataDir } = {}) {
         const autonomous = preset === 'coding' && input.autonomous === true;
         const maxCycles = Math.min(5, Math.max(1, Number(input.maxCycles) || 3));
         const runs = await getRuns();
-        const duplicate = runs.find((item) => ['running', 'cancelling'].includes(item.status) &&
+        const duplicate = runs.find((item) => ['running', 'cancelling', 'queued'].includes(item.status) &&
           item.task === task && item.model === model && item.preset === preset &&
           item.autonomous === autonomous && item.maxCycles === maxCycles &&
           JSON.stringify(item.models) === JSON.stringify(selectedModels));
@@ -554,7 +606,7 @@ export function createServer({ stateDir = dataDir } = {}) {
         run.rounds.push(first);
         runs.unshift(run); runs.splice(30); await saveRuns();
         await workspaces.dir(run.id);
-        void startRound(run, first);
+        enqueueRound(run, first);
         return json(res, 202, { run });
       }
       if (req.method === 'GET' && url.pathname === '/') {

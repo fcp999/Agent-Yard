@@ -43,8 +43,13 @@ and writes are atomic.
   did not complete are re-run, completed answers are preserved, and a completed
   or already-running mission is rejected. The UI shows the control only while
   the mission is interrupted.
-- Failure-injection coverage grew to 19 passing tests: transient 503 recovery,
-  duplicate active submission, and durable restart interruption.
+- Rounds now execute through a bounded in-process worker pool
+  (`MAX_CONCURRENT_ROUNDS`, default 3). Excess launches return `queued` without
+  making model calls, queued missions can be cancelled before starting, and an
+  identical submission queued behind the pool reuses the existing mission.
+- Failure-injection coverage grew to 21 passing tests: transient 503 recovery,
+  duplicate active submission, durable restart interruption, and bounded-queue
+  admission/cancellation.
 
 ## Findings by mission area
 
@@ -217,7 +222,7 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 19 tests pass, including cancellation, history clearing during active
+Expected: 21 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
 model discovery/chat fallback (including a hung primary route), autonomous
 no-progress termination, oversized-answer containment, path

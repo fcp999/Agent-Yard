@@ -14,7 +14,7 @@ async function listen(server) {
 async function waitForRun(base, id) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const { run } = await fetch(`${base}/api/runs/${id}`).then((response) => response.json());
-    if (!['running', 'cancelling'].includes(run.status)) return run;
+    if (!['running', 'cancelling', 'queued'].includes(run.status)) return run;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error('Mission did not finish in time.');
@@ -136,6 +136,63 @@ test('duplicate active mission submission reuses the existing run', async (t) =>
   assert.equal(second.run.id, first.run.id);
   await waitForRun(appUrl, first.run.id);
   assert.equal(ollama.requests.length, 4);
+});
+
+test('launch beyond the worker pool queues instead of starting, then runs', async (t) => {
+  const previous = process.env.MAX_CONCURRENT_ROUNDS;
+  process.env.MAX_CONCURRENT_ROUNDS = '1';
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  const ollama = mockOllama({ delay: 60 });
+  const ollamaUrl = await listen(ollama.server);
+  const app = createServer({ stateDir });
+  const appUrl = await listen(app);
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MAX_CONCURRENT_ROUNDS;
+    else process.env.MAX_CONCURRENT_ROUNDS = previous;
+    await Promise.all([new Promise((resolve) => app.close(resolve)), new Promise((resolve) => ollama.server.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const launch = (task) => fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task, model: 'test-model' }) }).then((r) => r.json());
+  const first = await launch('First mission.');
+  const second = await launch('Second mission.');
+  assert.equal(second.run.status, 'queued');
+  assert.equal(second.run.rounds[0].queue.state, 'queued');
+  // A queued mission must not have consumed any model call yet.
+  const afterBoth = ollama.requests.length;
+  assert.ok(afterBoth <= 4, `queued mission started early (${afterBoth} calls)`);
+  const finishedSecond = await waitForRun(appUrl, second.run.id);
+  assert.equal(finishedSecond.status, 'complete');
+  assert.equal(finishedSecond.rounds[0].queue.state, 'running');
+  const finishedFirst = await waitForRun(appUrl, first.run.id);
+  assert.equal(finishedFirst.status, 'complete');
+});
+
+test('cancelling a queued mission does not start it', async (t) => {
+  const previous = process.env.MAX_CONCURRENT_ROUNDS;
+  process.env.MAX_CONCURRENT_ROUNDS = '1';
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  const ollama = mockOllama({ delay: 80 });
+  const ollamaUrl = await listen(ollama.server);
+  const app = createServer({ stateDir });
+  const appUrl = await listen(app);
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MAX_CONCURRENT_ROUNDS;
+    else process.env.MAX_CONCURRENT_ROUNDS = previous;
+    await Promise.all([new Promise((resolve) => app.close(resolve)), new Promise((resolve) => ollama.server.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const launch = (task) => fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task, model: 'test-model' }) }).then((r) => r.json());
+  const first = await launch('Blocker mission.');
+  const second = await launch('Should be cancelled while queued.');
+  assert.equal(second.run.status, 'queued');
+  const cancel = await fetch(`${appUrl}/api/runs/${second.run.id}/cancel`, { method: 'POST' }).then((r) => r.json());
+  assert.equal(cancel.run.status, 'cancelled');
+  await waitForRun(appUrl, first.run.id);
+  const afterFirst = ollama.requests.length;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(ollama.requests.length, afterFirst, 'cancelled mission still made calls');
 });
 
 test('transient model errors are retried and recover', async (t) => {

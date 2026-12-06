@@ -28,6 +28,12 @@ Choose a crew preset, write a mission brief, and pick models. The three role age
 
 The page shows live agent status and lets you cancel a long run. When a run finishes, ask up to three follow-up rounds. Export the full mission and its answers as Markdown. Recent missions, connection settings, and per-role model choices are saved in `data/` beside the app. Clear history from the UI at any time.
 
+Rounds run through a bounded worker pool (`MAX_CONCURRENT_ROUNDS`, default 3).
+Beyond that, a mission is accepted with status `queued` and starts when a slot
+frees; queued missions make no model calls and can be cancelled before starting.
+An identical submission while a mission is still queued reuses that mission
+rather than queueing a duplicate.
+
 Transient network, HTTP 408/429, and server-side model failures are retried with
 a short bounded backoff. Identical submissions reuse an active mission instead
 of launching duplicate model work. If the service restarts during a mission,
