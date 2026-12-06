@@ -38,6 +38,8 @@ progress.
 When an endpoint returns usage telemetry, Agent-Yard saves per-call API dialect,
 attempt count, token counts, and Ollama duration fields with the run and shows
 aggregate prompt/output tokens in the mission header.
+Each model answer is limited to 64,000 UTF-8 bytes before it is saved or reused
+by the Coordinator; oversized answers fail once and are not retried.
 
 No prompt is sent anywhere except the Ollama endpoint you configured. Agent Yard does not sign in to provider accounts. Agents plan and review; they do not edit files, run shell commands, or stay running as background workers.
 

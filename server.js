@@ -9,6 +9,7 @@ import { develop } from './development.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(here, 'public');
 const dataDir = path.join(here, 'data');
+const MAX_MODEL_ANSWER_BYTES = 64_000;
 const defaultSettings = { endpoint: 'http://127.0.0.1:11434', model: '', models: {}, timeoutSeconds: 180 };
 const baseRoles = [
   { id: 'architect', name: 'Architect', mark: '01', description: 'Turns the request into a plan, with the goal and constraints up front.', prompt: 'Analyze the request, identify the goal and constraints, and propose a concise implementation plan.' },
@@ -155,6 +156,9 @@ async function askModel(settings, model, messages, signal) {
           ? data.message?.content
           : data.choices?.[0]?.message?.content;
         if (!answer) throw new Error('The model returned an empty response.');
+        if (typeof answer !== 'string' || Buffer.byteLength(answer) > MAX_MODEL_ANSWER_BYTES) {
+          throw new Error(`The model answer exceeds the ${MAX_MODEL_ANSWER_BYTES.toLocaleString()} byte safety limit.`);
+        }
         const promptTokens = dialect === 'ollama' ? data.prompt_eval_count : data.usage?.prompt_tokens;
         const outputTokens = dialect === 'ollama' ? data.eval_count : data.usage?.completion_tokens;
         const totalTokens = dialect === 'ollama'

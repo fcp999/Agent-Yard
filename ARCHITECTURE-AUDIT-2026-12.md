@@ -32,6 +32,9 @@ and writes are atomic.
 - Role/coordinator results now retain API dialect, attempt count, prompt/output
   tokens, and Ollama total/load/evaluation durations when the endpoint returns
   them. The UI aggregates visible token counts per run.
+- Individual model answers are capped at 64,000 UTF-8 bytes before persistence
+  or coordinator reuse. Oversized successful responses are permanent safety
+  failures and are not retried, preventing fourfold amplification.
 - Failure-injection coverage grew from 7 to 10 passing tests: transient 503
   recovery, duplicate active submission, and durable restart interruption.
 
@@ -84,7 +87,9 @@ and writes are atomic.
   history on every cycle. This can grow rapidly and repeatedly resend unchanged
   context.
 - Add a tokenizer-independent byte/character hard cap immediately, then model-
-  specific token estimation where metadata exists.
+  specific token estimation where metadata exists. The first layer now limits
+  each model answer to 64,000 UTF-8 bytes; the next layer should budget the full
+  coordinator input against model context metadata.
 - Store content hashes and send changed files plus targeted excerpts. Summarize
   old attempts into stable decisions, failed hypotheses, and test evidence.
 - Reserve output tokens for the coordinator and reject a launch whose input
@@ -204,8 +209,8 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 13 tests pass, including cancellation, history clearing during active
+Expected: 14 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
 model discovery/chat fallback (including a hung primary route), autonomous
-no-progress termination, path
+no-progress termination, oversized-answer containment, path
 isolation, and command allowlisting.

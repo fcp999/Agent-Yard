@@ -164,6 +164,31 @@ test('transient model errors are retried and recover', async (t) => {
   assert.ok(run.agents.some(agent => agent.metrics.attempts === 2));
 });
 
+test('oversized model answers fail safely without retry amplification', async (t) => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  let calls = 0;
+  const ollama = http.createServer((req, res) => {
+    if (req.url === '/api/chat') {
+      calls += 1; res.setHeader('content-type', 'application/json');
+      return res.end(JSON.stringify({ message: { content: 'x'.repeat(64_001) } }));
+    }
+    res.statusCode = 404; res.end('{}');
+  });
+  const ollamaUrl = await listen(ollama);
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  t.after(async () => {
+    await Promise.all([new Promise(resolve => app.close(resolve)), new Promise(resolve => ollama.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const started = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task: 'Bound this output.', model: 'test-model' }) }).then(r => r.json());
+  const run = await waitForRun(appUrl, started.run.id);
+  assert.equal(run.status, 'partial');
+  assert.ok(run.agents.every(agent => agent.status === 'error'));
+  assert.ok(run.agents.every(agent => /64,000 byte safety limit/.test(agent.answer)));
+  assert.equal(calls, 4);
+});
+
 test('restart interruption state is persisted to disk', async (t) => {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
