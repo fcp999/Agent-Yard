@@ -121,16 +121,44 @@ async function askModel(settings, model, messages, signal) {
   const cancel = () => controller.abort();
   signal?.addEventListener('abort', cancel, { once: true });
   try {
-    const res = await fetch(`${normalizeEndpoint(settings.endpoint)}/api/chat`, {
-      method: 'POST', signal: controller.signal,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model, messages, stream: false, options: { temperature: 0.35 } })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Model call failed (${res.status}).`);
-    const answer = data.message?.content;
-    if (!answer) throw new Error('The model returned an empty response.');
-    return answer;
+    let lastError;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const res = await fetch(`${normalizeEndpoint(settings.endpoint)}/api/chat`, {
+          method: 'POST', signal: controller.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model, messages, stream: false, options: { temperature: 0.35 } })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const error = new Error(data.error || `Model call failed (${res.status}).`);
+          error.status = res.status;
+          throw error;
+        }
+        const answer = data.message?.content;
+        if (!answer) throw new Error('The model returned an empty response.');
+        return answer;
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        lastError = error;
+        const transient = error.status === 408 || error.status === 429 ||
+          (error.status >= 500 && error.status <= 599) || error.name === 'TypeError';
+        if (!transient || attempt === 3) throw error;
+        await new Promise((resolve, reject) => {
+          const retry = setTimeout(() => {
+            controller.signal.removeEventListener('abort', stop);
+            resolve();
+          }, attempt * 100);
+          const stop = () => {
+            clearTimeout(retry);
+            controller.signal.removeEventListener('abort', stop);
+            reject(Object.assign(new Error('Cancelled.'), { name: 'AbortError' }));
+          };
+          controller.signal.addEventListener('abort', stop, { once: true });
+        });
+      }
+    }
+    throw lastError;
   } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
 }
 
@@ -143,18 +171,21 @@ export function createServer({ stateDir = dataDir } = {}) {
   const controllers = new Map();
   const deletedRuns = new Set();
   const getRuns = () => (historyPromise ||= readJson(historyPath, []).then(runs => {
+    let changed = false;
     for (const run of runs) {
       if (['running', 'cancelling'].includes(run.status)) {
         run.status = 'interrupted';
         run.error = 'Server restarted. Previous model calls were interrupted; start a follow-up or new mission.';
         run.finishedAt = new Date().toISOString();
+        changed = true;
       }
     }
+    if (changed) writeQueue = writeQueue.catch(() => {}).then(() => writeJson(historyPath, runs.slice(0, 30)));
     return runs;
   }));
   async function saveRuns() {
     const runs = await getRuns();
-    writeQueue = writeQueue.then(() => writeJson(historyPath, runs.slice(0, 30)));
+    writeQueue = writeQueue.catch(() => {}).then(() => writeJson(historyPath, runs.slice(0, 30)));
     return writeQueue;
   }
   async function saveRun(run) {
@@ -348,10 +379,18 @@ export function createServer({ stateDir = dataDir } = {}) {
         if (task.length > 12_000) return json(res, 400, { error: 'Keep a job under 12,000 characters.' });
         const selectedModels = Object.fromEntries(baseRoles.map((role) => [role.id, String(input.models?.[role.id] || model).trim()]));
         if (!model || Object.values(selectedModels).some((item) => !item)) return json(res, 400, { error: 'Choose a model for the Coordinator and each role.' });
-        const run = { id: randomUUID(), task, model, models: selectedModels, preset, autonomous: preset === 'coding' && input.autonomous === true, maxCycles: Math.min(5, Math.max(1, Number(input.maxCycles) || 3)), status: 'running', createdAt: new Date().toISOString(), agents: [], coordinator: null, rounds: [], progress: { completed: 0, total: 4, message: 'Starting crew…' } };
+        const autonomous = preset === 'coding' && input.autonomous === true;
+        const maxCycles = Math.min(5, Math.max(1, Number(input.maxCycles) || 3));
+        const runs = await getRuns();
+        const duplicate = runs.find((item) => ['running', 'cancelling'].includes(item.status) &&
+          item.task === task && item.model === model && item.preset === preset &&
+          item.autonomous === autonomous && item.maxCycles === maxCycles &&
+          JSON.stringify(item.models) === JSON.stringify(selectedModels));
+        if (duplicate) return json(res, 202, { run: duplicate, deduplicated: true });
+        const run = { id: randomUUID(), task, model, models: selectedModels, preset, autonomous, maxCycles, status: 'running', createdAt: new Date().toISOString(), agents: [], coordinator: null, rounds: [], progress: { completed: 0, total: 4, message: 'Starting crew…' } };
         const first = { number: 1, prompt: task, agents: [], coordinator: null, status: 'queued', createdAt: run.createdAt };
         run.rounds.push(first);
-        const runs = await getRuns(); runs.unshift(run); runs.splice(30); await saveRuns();
+        runs.unshift(run); runs.splice(30); await saveRuns();
         await workspaces.dir(run.id);
         void startRound(run, first);
         return json(res, 202, { run });

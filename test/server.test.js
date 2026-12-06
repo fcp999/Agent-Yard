@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from '../server.js';
 
 async function listen(server) {
@@ -113,6 +113,65 @@ test('mission can be cancelled while agents are working', async (t) => {
   const final = await waitForRun(appUrl, started.run.id);
   assert.equal(final.status, 'cancelled');
   assert.equal(final.rounds[0].coordinator.status, 'cancelled');
+});
+
+test('duplicate active mission submission reuses the existing run', async (t) => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  const ollama = mockOllama({ delay: 100 });
+  const ollamaUrl = await listen(ollama.server);
+  const app = createServer({ stateDir });
+  const appUrl = await listen(app);
+  t.after(async () => {
+    await Promise.all([new Promise((resolve) => app.close(resolve)), new Promise((resolve) => ollama.server.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const payload = JSON.stringify({ task: 'Do this once.', model: 'test-model' });
+  const first = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload }).then(r => r.json());
+  const second = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload }).then(r => r.json());
+  assert.equal(second.deduplicated, true);
+  assert.equal(second.run.id, first.run.id);
+  await waitForRun(appUrl, first.run.id);
+  assert.equal(ollama.requests.length, 4);
+});
+
+test('transient model errors are retried and recover', async (t) => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  let calls = 0;
+  const ollama = http.createServer(async (req, res) => {
+    if (req.url === '/api/chat') {
+      calls += 1;
+      if (calls === 1) { res.writeHead(503, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: 'warming up' })); }
+      res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ message: { content: 'Recovered answer' } }));
+    }
+    if (req.url === '/api/tags') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ models: [{ name: 'test-model' }] })); }
+    res.writeHead(404).end();
+  });
+  const ollamaUrl = await listen(ollama);
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  t.after(async () => {
+    await Promise.all([new Promise(resolve => app.close(resolve)), new Promise(resolve => ollama.close(resolve))]);
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  await fetch(`${appUrl}/api/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: ollamaUrl }) });
+  const started = await fetch(`${appUrl}/api/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ task: 'Recover transiently.', model: 'test-model' }) }).then(r => r.json());
+  const run = await waitForRun(appUrl, started.run.id);
+  assert.equal(run.status, 'complete');
+  assert.equal(calls, 5);
+});
+
+test('restart interruption state is persisted to disk', async (t) => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'agent-yard-test-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const run = { id: '12345678-1234-1234-1234-123456789abc', task: 'unfinished', status: 'running', rounds: [] };
+  await writeFile(path.join(stateDir, 'runs.json'), JSON.stringify([run]));
+  const app = createServer({ stateDir }); const appUrl = await listen(app);
+  const loaded = await fetch(`${appUrl}/api/runs`).then(r => r.json());
+  assert.equal(loaded.runs[0].status, 'interrupted');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const disk = JSON.parse(await readFile(path.join(stateDir, 'runs.json'), 'utf8'));
+  assert.equal(disk[0].status, 'interrupted');
+  await new Promise(resolve => app.close(resolve));
 });
 
 test('clearing history during an active mission does not resurrect it', async (t) => {

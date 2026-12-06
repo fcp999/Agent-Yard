@@ -28,6 +28,11 @@ Choose a crew preset, write a mission brief, and pick models. The three role age
 
 The page shows live agent status and lets you cancel a long run. When a run finishes, ask up to three follow-up rounds. Export the full mission and its answers as Markdown. Recent missions, connection settings, and per-role model choices are saved in `data/` beside the app. Clear history from the UI at any time.
 
+Transient network, HTTP 408/429, and server-side model failures are retried with
+a short bounded backoff. Identical submissions reuse an active mission instead
+of launching duplicate model work. If the service restarts during a mission,
+the run is durably marked interrupted rather than left falsely running.
+
 No prompt is sent anywhere except the Ollama endpoint you configured. Agent Yard does not sign in to provider accounts. Agents plan and review; they do not edit files, run shell commands, or stay running as background workers.
 
 ## Test
