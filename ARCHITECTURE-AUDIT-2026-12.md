@@ -23,6 +23,9 @@ and writes are atomic.
   state.
 - Execution now matches discovery: an endpoint discovered through `/v1/models`
   can run through `/v1/chat/completions` when `/api/chat` returns 404/405.
+- Model discovery now gives each dialect probe its own timeout inside a total
+  budget, so a hung `/api/tags` route cannot consume the entire budget and hide
+  a healthy `/v1/models` endpoint.
 - Autonomous development now stops after two consecutive cycles produce the
   same files, test result/output, and reviewer verdict instead of burning every
   configured cycle on duplicate work.
@@ -40,9 +43,9 @@ and writes are atomic.
   `/api/chat` to `/v1/chat/completions` on 404/405. Persisting the discovered
   dialect would avoid one failed probe per call and enable dialect-specific
   capability metadata.
-- A single 12-second controller covers both discovery routes. A slow first route
-  can starve the fallback. Give each probe a bounded child timeout plus a total
-  budget.
+- Each discovery route now has a bounded child timeout inside a total budget.
+  Persist endpoint health so repeated refreshes can try the last working dialect
+  first without permanently suppressing recovery probes.
 - Model names are accepted on mission creation without checking the most recent
   discovery result. Cloud tags can disappear between load and launch. Validate
   early for a better error, while still handling runtime removal.
@@ -201,7 +204,8 @@ and writes are atomic.
 npm test
 ```
 
-Expected: 12 tests pass, including cancellation, history clearing during active
+Expected: 13 tests pass, including cancellation, history clearing during active
 work, duplicate active submission, transient 503 recovery, restart persistence,
-model discovery/chat fallback, autonomous no-progress termination, path
+model discovery/chat fallback (including a hung primary route), autonomous
+no-progress termination, path
 isolation, and command allowlisting.

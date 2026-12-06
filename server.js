@@ -77,13 +77,16 @@ async function getSettings(stateDir = dataDir) {
   return { ...defaultSettings, ...saved };
 }
 
-async function fetchModels(settings) {
+export async function fetchModels(settings, { routeTimeoutMs = 6000, totalTimeoutMs = 12000 } = {}) {
   const base = normalizeEndpoint(settings.endpoint);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
   const diagnostics = [];
+  const deadline = Date.now() + totalTimeoutMs;
   try {
     for (const route of ['/api/tags', '/v1/models']) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(routeTimeoutMs, remaining));
       try {
         const response = await fetch(base + route, { signal: controller.signal });
         if (!response.ok) {
@@ -102,17 +105,17 @@ async function fetchModels(settings) {
         if (models.length) return { models, endpoint: base, api: route };
         diagnostics.push(route + ': valid response but no models');
       } catch (error) {
-        if (controller.signal.aborted) throw error;
-        diagnostics.push(route + ': ' + error.message);
+        diagnostics.push(route + ': ' + (controller.signal.aborted ? 'timed out' : error.message));
+      } finally {
+        clearTimeout(timer);
       }
     }
     throw Object.assign(new Error('No models discovered at ' + base + '. ' + diagnostics.join('; ') +
       '. Check that Ollama is running, the port is reachable from the Agent Yard server, and models are installed.'), { status: 502 });
   } catch (error) {
-    if (controller.signal.aborted) throw new Error('Timed out connecting to ' + base + ' (12 seconds). Verify host, port and firewall.');
     if (error.cause?.code) error.message += ' (' + error.cause.code + ')';
     throw error;
-  } finally { clearTimeout(timer); }
+  }
 }
 
 async function askModel(settings, model, messages, signal) {

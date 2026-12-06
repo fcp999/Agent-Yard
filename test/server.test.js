@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from '../server.js';
+import { createServer, fetchModels } from '../server.js';
 
 async function listen(server) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -235,6 +235,24 @@ test('connection probe reports endpoint and API, including OpenAI-compatible fal
   const details = await bad.json();
   assert.match(details.error, /127\.0\.0\.1:1/);
   assert.match(details.error, /No models discovered/);
+});
+
+test('a hung Ollama discovery route does not block compatible fallback', async t => {
+  const mock = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/tags') {
+      const timer = setTimeout(() => { if (!res.destroyed) res.end(JSON.stringify({ models: [] })); }, 200);
+      req.on('close', () => clearTimeout(timer));
+      return;
+    }
+    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'fallback-model' }] }));
+    res.statusCode = 404; res.end('{}');
+  });
+  const base = await listen(mock);
+  t.after(() => { mock.closeAllConnections(); return new Promise(resolve => mock.close(resolve)); });
+  const found = await fetchModels({ endpoint: base }, { routeTimeoutMs: 20, totalTimeoutMs: 200 });
+  assert.equal(found.api, '/v1/models');
+  assert.equal(found.models[0].id, 'fallback-model');
 });
 
 test('missions use OpenAI-compatible chat when Ollama chat is unavailable', async t => {
